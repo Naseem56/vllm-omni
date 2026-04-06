@@ -169,7 +169,6 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         instance = cls.__new__(cls)
         instance._diffusion_mode = True
         instance._diffusion_engine = diffusion_engine
-        instance._diffusion_model_name = model_name
         instance._diffusion_stage_configs = stage_configs
         return instance
 
@@ -924,6 +923,26 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
 
         return None
 
+    def _get_runtime_model_config(self) -> Any | None:
+        """Return the best-available model config for this serving mode."""
+        model_config = getattr(self, "model_config", None)
+        if model_config is not None:
+            return model_config
+
+        engine_client = getattr(self, "engine_client", None)
+        if engine_client is not None:
+            model_config = getattr(engine_client, "model_config", None)
+            if model_config is not None:
+                return model_config
+
+        diffusion_engine = getattr(self, "_diffusion_engine", None)
+        if diffusion_engine is not None:
+            model_config = getattr(diffusion_engine, "model_config", None)
+            if model_config is not None:
+                return model_config
+
+        return None
+
     async def _resolve_ref_audio(self, ref_audio_str: str) -> tuple[list[float], int]:
         """Resolve ref_audio to (wav_samples, sample_rate).
 
@@ -931,11 +950,16 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         URLs, ``data:`` base64 URIs, and ``file:`` local paths (the latter
         gated by ``--allowed-local-media-path``).
         """
-        model_config = self.model_config
-        connector = MediaConnector(
-            allowed_local_media_path=model_config.allowed_local_media_path,
-            allowed_media_domains=model_config.allowed_media_domains,
-        )
+        model_config = self._get_runtime_model_config()
+        connector_kwargs: dict[str, Any] = {}
+        if model_config is not None:
+            allowed_local_media_path = getattr(model_config, "allowed_local_media_path", "") or ""
+            allowed_media_domains = getattr(model_config, "allowed_media_domains", None)
+            connector_kwargs["allowed_local_media_path"] = allowed_local_media_path
+            if allowed_media_domains is not None:
+                connector_kwargs["allowed_media_domains"] = allowed_media_domains
+
+        connector = MediaConnector(**connector_kwargs)
         wav_np, sr = await connector.fetch_audio_async(ref_audio_str)
         wav_np = np.asarray(wav_np, dtype=np.float32)
         if wav_np.ndim > 1:
@@ -1352,7 +1376,8 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             sampling_params_list = copy.deepcopy(sampling_params_list)
             text_len = len(request.input)  # rough char-level estimate
             # Use the model's configured ratios (defaults: min=2, max=20)
-            hf_cfg = self.model_config.hf_config
+            model_config = self._get_runtime_model_config()
+            hf_cfg = getattr(model_config, "hf_config", None)
             min_ratio = getattr(hf_cfg, "min_token_text_ratio", 2)
             max_ratio = getattr(hf_cfg, "max_token_text_ratio", 20)
             min_tokens = max(1, int(text_len * min_ratio))
@@ -1451,13 +1476,32 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         from vllm_omni.outputs import OmniRequestOutput
 
         try:
+            if not request.input or not request.input.strip():
+                return self._diffusion_error_response("Input text cannot be empty")
+
             request_id = f"speech-{random_uuid()}"
-            prompt = request.input
+            prompt: dict[str, Any] = {
+                "input": request.input.strip(),
+            }
+            if request.task_type is not None:
+                prompt["task_type"] = request.task_type
+            if request.language is not None and request.language.strip():
+                prompt["language"] = request.language.strip()
+            if request.instructions is not None and request.instructions.strip():
+                prompt["instructions"] = request.instructions.strip()
+            if request.ref_text is not None and request.ref_text.strip():
+                prompt["ref_text"] = request.ref_text.strip()
+            if request.ref_audio is not None:
+                fmt_err = self._validate_ref_audio_format(request.ref_audio)
+                if fmt_err is not None:
+                    return self._diffusion_error_response(fmt_err)
+                wav_list, sr = await self._resolve_ref_audio(request.ref_audio)
+                prompt["multi_modal_data"] = {"audio": [wav_list, sr]}
 
             logger.info(
                 "Diffusion TTS speech request %s: text=%r",
                 request_id,
-                prompt[:50] + "..." if len(prompt) > 50 else prompt,
+                request.input[:50] + "..." if len(request.input) > 50 else request.input,
             )
 
             generator = self._diffusion_engine.generate(
