@@ -123,25 +123,6 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
         self.reference_audio_encoder: OmniVoiceReferenceAudioEncoder | None = None
         self.debug_clone = os.environ.get("OMNIVOICE_DEBUG_CLONE", "").lower() in {"1", "true", "yes", "on"}
 
-    def _normalize_ref_audio_tokens(
-        self,
-        raw_ref_audio_tokens: object,
-        *,
-        device: torch.device,
-    ) -> torch.Tensor:
-        ref_audio_tokens = torch.as_tensor(raw_ref_audio_tokens, dtype=torch.long, device=device)
-        if ref_audio_tokens.dim() == 3 and ref_audio_tokens.shape[0] == 1:
-            ref_audio_tokens = ref_audio_tokens.squeeze(0)
-        if ref_audio_tokens.dim() != 2:
-            raise ValueError("'ref_audio_tokens' must have shape [8, T] or [T, 8]")
-        if ref_audio_tokens.shape[0] == self.config.num_audio_codebook:
-            return ref_audio_tokens.contiguous()
-        if ref_audio_tokens.shape[1] == self.config.num_audio_codebook:
-            return ref_audio_tokens.transpose(0, 1).contiguous()
-        raise ValueError(
-            f"'ref_audio_tokens' must have {self.config.num_audio_codebook} codebooks for OmniVoice cloning"
-        )
-
     def _encode_text_tokens(self, text: str, *, device: torch.device) -> torch.Tensor:
         encoding = self.tokenizer.encode(text)
         return torch.tensor(encoding.ids, dtype=torch.long, device=device)
@@ -171,6 +152,28 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
             raise ValueError("OmniVoice Base task requires reference audio as [waveform, sample_rate]")
         return waveform, int(sample_rate)
 
+    def _normalize_ref_audio_tokens(
+        self,
+        raw_tokens: object,
+        *,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if isinstance(raw_tokens, torch.Tensor):
+            ref_audio_tokens = raw_tokens
+        else:
+            ref_audio_tokens = torch.as_tensor(raw_tokens, dtype=torch.long)
+        if ref_audio_tokens.dim() == 3 and ref_audio_tokens.shape[0] == 1:
+            ref_audio_tokens = ref_audio_tokens.squeeze(0)
+        if ref_audio_tokens.dim() != 2:
+            raise ValueError("OmniVoice speaker profile requires 'ref_audio_tokens' shaped [num_codebooks, num_frames]")
+        if ref_audio_tokens.shape[0] == self.config.num_audio_codebook:
+            return ref_audio_tokens.to(device=device, dtype=torch.long).contiguous()
+        if ref_audio_tokens.shape[1] == self.config.num_audio_codebook:
+            return ref_audio_tokens.transpose(0, 1).to(device=device, dtype=torch.long).contiguous()
+        raise ValueError(
+            f"OmniVoice speaker profile must have {self.config.num_audio_codebook} codebooks in 'ref_audio_tokens'"
+        )
+
     @torch.inference_mode()
     def forward(self, req: OmniDiffusionRequest) -> DiffusionOutput:
         """Generate speech audio from text.
@@ -189,6 +192,7 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
         ref_text = None
         ref_rms = None
         ref_audio_tokens = None
+        raw_ref_audio_tokens = None
         raw_ref_audio = None
         if isinstance(prompt, dict):
             text = str(prompt.get("input", prompt.get("text", prompt.get("prompt", "")))).strip()
@@ -196,17 +200,17 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
             lang = _normalize_optional_text(prompt.get("language", prompt.get("lang")))
             instruct = _normalize_optional_text(prompt.get("instructions", prompt.get("instruct")))
             ref_text = _normalize_optional_text(prompt.get("ref_text"))
+            raw_ref_audio_tokens = prompt.get("ref_audio_tokens")
+            if prompt.get("ref_rms") is not None:
+                ref_rms = float(prompt["ref_rms"])
             multi_modal_data = prompt.get("multi_modal_data", {})
             if isinstance(multi_modal_data, dict):
                 raw_ref_audio = multi_modal_data.get("audio")
-            raw_ref_audio_tokens = prompt.get("ref_audio_tokens")
-            if raw_ref_audio_tokens is not None:
-                ref_audio_tokens = self._normalize_ref_audio_tokens(raw_ref_audio_tokens, device=self.device)
-            raw_ref_rms = prompt.get("ref_rms")
-            if raw_ref_rms is not None:
-                ref_rms = float(raw_ref_rms)
         else:
             text = str(prompt)
+
+        if raw_ref_audio_tokens is not None:
+            ref_audio_tokens = self._normalize_ref_audio_tokens(raw_ref_audio_tokens, device=self.device)
 
         if task_type is None and (ref_text is not None or raw_ref_audio is not None or ref_audio_tokens is not None):
             task_type = "Base"
@@ -232,13 +236,13 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
                     },
                 )
 
+        if ref_audio_tokens is not None:
+            raw_ref_audio = None
         if not text:
             return DiffusionOutput(error="Empty text prompt")
         if task_type == "Base" and ref_audio_tokens is None:
             return DiffusionOutput(error="OmniVoice Base task requires 'ref_audio'")
         if task_type != "Base":
-            if ref_audio_tokens is not None:
-                return DiffusionOutput(error="'ref_audio_tokens' is only valid for Base task")
             if raw_ref_audio is not None:
                 return DiffusionOutput(error="'ref_audio' is only valid for Base task")
             if ref_text is not None:
