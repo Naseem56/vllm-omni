@@ -38,6 +38,8 @@ from vllm_omni.model_executor.models.fish_speech.prompt_utils import (
     estimate_fish_voice_clone_prompt_len_from_normalized,
     normalize_fish_voice_clone_texts,
 )
+from vllm_omni.model_executor.models.omnivoice.reference_audio import _resolve_model_dir
+from vllm_omni.model_executor.models.omnivoice.speaker_profile import load_omnivoice_speaker_profile
 from vllm_omni.outputs import OmniRequestOutput
 
 logger = init_logger(__name__)
@@ -73,6 +75,10 @@ _REF_AUDIO_MAX_DURATION = 30.0  # seconds
 _TTS_MAX_INSTRUCTIONS_LENGTH = 500
 _TTS_MAX_NEW_TOKENS_MIN = 1
 _TTS_MAX_NEW_TOKENS_MAX = 4096
+
+
+def _resolve_omnivoice_speaker_profiles_dir(model_ref: str) -> Path:
+    return Path(_resolve_model_dir(model_ref)) / "speaker_profiles"
 
 
 def _create_wav_header(sample_rate: int, num_channels: int = 1, bits_per_sample: int = 16) -> bytes:
@@ -169,8 +175,25 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         instance = cls.__new__(cls)
         instance._diffusion_mode = True
         instance._diffusion_engine = diffusion_engine
-        instance._diffusion_model_name = model_name
         instance._diffusion_stage_configs = stage_configs
+        speech_voice_samples_dir = os.environ.get("SPEECH_VOICE_SAMPLES", "/tmp/voice_samples")
+        instance.uploaded_speakers_dir = Path(speech_voice_samples_dir)
+        instance.uploaded_speakers_dir.mkdir(parents=True, exist_ok=True)
+        instance.uploaded_speakers = {}
+        instance.supported_speakers = set()
+        instance.persisted_speakers = {}
+        instance.omnivoice_speaker_profiles_dir = _resolve_omnivoice_speaker_profiles_dir(model_name)
+        instance._tts_model_type = None
+        if instance.omnivoice_speaker_profiles_dir.is_dir():
+            instance._tts_model_type = "omnivoice"
+            instance._load_omnivoice_speaker_profiles()
+            return instance
+        for stage in stage_configs or []:
+            model_stage = getattr(getattr(stage, "engine_args", None), "model_stage", None)
+            if model_stage in _OMNIVOICE_TTS_MODEL_STAGES:
+                instance._tts_model_type = "omnivoice"
+                instance._load_omnivoice_speaker_profiles()
+                break
         return instance
 
     def __init__(self, *args, **kwargs):
@@ -205,6 +228,11 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         # Load supported speakers (built-in only; uploaded voices start empty)
         self.supported_speakers = self._load_supported_speakers()
         self.uploaded_speakers: dict[str, dict] = {}
+        self.persisted_speakers: dict[str, dict] = {}
+        model_ref = self.engine_client.model_config.model
+        self.omnivoice_speaker_profiles_dir = _resolve_omnivoice_speaker_profiles_dir(model_ref)
+        if self._tts_model_type == "omnivoice":
+            self._load_omnivoice_speaker_profiles()
         logger.warning(
             "Uploaded voices are ephemeral and will be lost on server restart. "
             "Re-upload voices after each restart if needed."
@@ -419,6 +447,31 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         except Exception as e:
             logger.warning("Failed to estimate Fish Speech prompt length, using fallback 2048: %s", e)
             return 2048
+
+    def _load_omnivoice_speaker_profiles(self) -> None:
+        loaded_profiles: dict[str, dict] = {}
+        if not self.omnivoice_speaker_profiles_dir.is_dir():
+            self.persisted_speakers = loaded_profiles
+            return
+        for path in sorted(self.omnivoice_speaker_profiles_dir.glob("*.pt")):
+            try:
+                profile = load_omnivoice_speaker_profile(path)
+            except Exception as e:
+                logger.warning("Skipping invalid OmniVoice speaker profile %s: %s", path, e)
+                continue
+            speaker_name = profile["name"]
+            profile.setdefault("consent", "")
+            loaded_profiles[speaker_name] = profile
+            self.supported_speakers.add(speaker_name)
+
+        self.persisted_speakers = loaded_profiles
+        if loaded_profiles:
+            logger.info(
+                "Loaded %d OmniVoice speaker profiles from %s: %s",
+                len(loaded_profiles),
+                self.omnivoice_speaker_profiles_dir,
+                sorted(loaded_profiles),
+            )
 
     def _get_uploaded_audio_data(self, voice_name: str) -> str | None:
         """Get base64 encoded audio data for uploaded voice."""
@@ -924,6 +977,26 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
 
         return None
 
+    def _get_runtime_model_config(self) -> Any | None:
+        """Return the best-available model config for this serving mode."""
+        model_config = getattr(self, "model_config", None)
+        if model_config is not None:
+            return model_config
+
+        engine_client = getattr(self, "engine_client", None)
+        if engine_client is not None:
+            model_config = getattr(engine_client, "model_config", None)
+            if model_config is not None:
+                return model_config
+
+        diffusion_engine = getattr(self, "_diffusion_engine", None)
+        if diffusion_engine is not None:
+            model_config = getattr(diffusion_engine, "model_config", None)
+            if model_config is not None:
+                return model_config
+
+        return None
+
     async def _resolve_ref_audio(self, ref_audio_str: str) -> tuple[list[float], int]:
         """Resolve ref_audio to (wav_samples, sample_rate).
 
@@ -931,11 +1004,16 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         URLs, ``data:`` base64 URIs, and ``file:`` local paths (the latter
         gated by ``--allowed-local-media-path``).
         """
-        model_config = self.model_config
-        connector = MediaConnector(
-            allowed_local_media_path=model_config.allowed_local_media_path,
-            allowed_media_domains=model_config.allowed_media_domains,
-        )
+        model_config = self._get_runtime_model_config()
+        connector_kwargs: dict[str, Any] = {}
+        if model_config is not None:
+            allowed_local_media_path = getattr(model_config, "allowed_local_media_path", "") or ""
+            allowed_media_domains = getattr(model_config, "allowed_media_domains", None)
+            connector_kwargs["allowed_local_media_path"] = allowed_local_media_path
+            if allowed_media_domains is not None:
+                connector_kwargs["allowed_media_domains"] = allowed_media_domains
+
+        connector = MediaConnector(**connector_kwargs)
         wav_np, sr = await connector.fetch_audio_async(ref_audio_str)
         wav_np = np.asarray(wav_np, dtype=np.float32)
         if wav_np.ndim > 1:
@@ -1352,7 +1430,8 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             sampling_params_list = copy.deepcopy(sampling_params_list)
             text_len = len(request.input)  # rough char-level estimate
             # Use the model's configured ratios (defaults: min=2, max=20)
-            hf_cfg = self.model_config.hf_config
+            model_config = self._get_runtime_model_config()
+            hf_cfg = getattr(model_config, "hf_config", None)
             min_ratio = getattr(hf_cfg, "min_token_text_ratio", 2)
             max_ratio = getattr(hf_cfg, "max_token_text_ratio", 20)
             min_tokens = max(1, int(text_len * min_ratio))
@@ -1449,15 +1528,21 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
     ) -> Response:
         """Handle speech generation for pure diffusion TTS models (e.g. OmniVoice)."""
         from vllm_omni.outputs import OmniRequestOutput
+        from vllm_omni.model_executor.models.omnivoice.serving import build_omnivoice_diffusion_prompt
 
         try:
             request_id = f"speech-{random_uuid()}"
-            prompt = request.input
+            prompt = await build_omnivoice_diffusion_prompt(
+                request,
+                resolve_ref_audio=self._resolve_ref_audio,
+                validate_ref_audio_format=self._validate_ref_audio_format,
+                speaker_profiles=self.persisted_speakers,
+            )
 
             logger.info(
                 "Diffusion TTS speech request %s: text=%r",
                 request_id,
-                prompt[:50] + "..." if len(prompt) > 50 else prompt,
+                request.input[:50] + "..." if len(request.input) > 50 else request.input,
             )
 
             generator = self._diffusion_engine.generate(

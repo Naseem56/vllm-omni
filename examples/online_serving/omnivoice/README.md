@@ -36,6 +36,18 @@ curl -X POST http://localhost:8091/v1/audio/speech \
         "voice": "default",
         "response_format": "wav"
     }' --output output.wav
+
+# Voice cloning
+REF_AUDIO_B64=$(base64 < /path/to/reference.wav | tr -d '\n')
+curl -X POST http://localhost:8091/v1/audio/speech \
+    -H "Content-Type: application/json" \
+    -d "{
+        \"input\": \"Hello, how are you?\",
+        \"task_type\": \"Base\",
+        \"ref_audio\": \"data:audio/wav;base64,${REF_AUDIO_B64}\",
+        \"ref_text\": \"Reference transcript\",
+        \"response_format\": \"wav\"
+    }" --output clone.wav
 ```
 
 ### Using Python
@@ -94,15 +106,31 @@ The CLI client supports:
 - `--language`: Language hint (default: Auto)
 - `--output` (or `-o`): Output file path (default: `omnivoice_output.wav`)
 
+## Using the Gradio Demo
+
+The OmniVoice folder also includes a Gradio demo with:
+
+- gapless streaming playback via an AudioWorklet player
+- a non-streaming fallback using Gradio's audio component
+- official OmniVoice-style Auto Voice, Voice Clone, and Voice Design modes
+- free-form official language names / ISO codes for OmniVoice's 600+ languages
+
+Run it after starting the server:
+
+```bash
+cd examples/online_serving/omnivoice
+python gradio_demo.py --api-base http://localhost:8091
+```
+
 ## Inference Modes
 
-OmniVoice supports three inference modes. Currently, **auto voice** is supported through the online Speech API. Voice cloning and voice design are available via offline inference (see `examples/offline_inference/omnivoice/`).
+OmniVoice supports three inference modes. Auto voice, voice cloning, and voice design are available through the online Speech API.
 
 | Mode | Description | Online API | Offline |
 |------|-------------|:----------:|:-------:|
 | Auto Voice | Generate speech without reference | Yes | Yes |
-| Voice Clone | Clone from reference audio + transcript | - | Yes |
-| Voice Design | Control style via natural language instruction | - | Yes |
+| Voice Clone | Clone from reference audio + transcript | Yes | Yes |
+| Voice Design | Control style via natural language instruction | Yes | Yes |
 
 ## Architecture
 

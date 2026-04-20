@@ -1034,22 +1034,26 @@ async def list_voices(raw_request: Request):
 
     # Get uploaded speakers details
     uploaded_speakers = []
+    listed_custom_speakers = {}
+    if hasattr(handler, "persisted_speakers"):
+        listed_custom_speakers.update(handler.persisted_speakers)
     if hasattr(handler, "uploaded_speakers"):
-        for voice_name, info in handler.uploaded_speakers.items():
-            voice_entry = {
-                "name": info.get("name", voice_name),
-                "consent": info.get("consent", ""),
-                "created_at": info.get("created_at", 0),
-                "file_size": info.get("file_size", 0),
-                "mime_type": info.get("mime_type", ""),
-                "embedding_source": info.get("embedding_source", "audio"),
-                "embedding_dim": info.get("embedding_dim"),
-            }
-            if info.get("ref_text"):
-                voice_entry["ref_text"] = info["ref_text"]
-            if info.get("speaker_description"):
-                voice_entry["speaker_description"] = info["speaker_description"]
-            uploaded_speakers.append(voice_entry)
+        listed_custom_speakers.update(handler.uploaded_speakers)
+    for voice_name, info in listed_custom_speakers.items():
+        voice_entry = {
+            "name": info.get("name", voice_name),
+            "consent": info.get("consent", ""),
+            "created_at": info.get("created_at", 0),
+            "file_size": info.get("file_size", 0),
+            "mime_type": info.get("mime_type", ""),
+            "embedding_source": info.get("embedding_source", "audio"),
+            "embedding_dim": info.get("embedding_dim"),
+        }
+        if info.get("ref_text"):
+            voice_entry["ref_text"] = info["ref_text"]
+        if info.get("speaker_description"):
+            voice_entry["speaker_description"] = info["speaker_description"]
+        uploaded_speakers.append(voice_entry)
 
     return JSONResponse(content={"voices": speakers, "uploaded_voices": uploaded_speakers})
 
